@@ -29,35 +29,22 @@ pub(crate) fn run(cfg: &Config, tx: &Sender<CrateUnit>) -> Result<Option<cache::
     let ws_root = metadata.workspace_root.as_std_path().to_path_buf();
     let ws_roots = WsRoots::new(&ws_root);
 
-    let mut cache_opt = cfg
-        .experimental_cache
-        .then(|| cache::Cache::load(metadata.workspace_root.as_std_path()));
+    let mut cache_opt = if cfg.experimental_cache {
+        cache::Cache::load(&cfg.rustfmt_args)
+    } else {
+        None
+    };
 
     let workspace_members: HashSet<&cargo_metadata::PackageId> =
         metadata.workspace_members.iter().collect();
 
     let at_root = at_workspace_root(cfg, metadata.workspace_root.as_std_path());
     let selected = select_packages(cfg, &metadata, &workspace_members, at_root)?;
+    validate_editions(&metadata.packages, &selected)?;
 
-    // Cross-crate dedup. Some workspaces have targets whose `src_path`
-    // contains `..` segments reaching into another crate's tree (e.g.
-    // polkadot's `malus`). After canonicalization those files would be
-    // claimed by multiple crates, possibly with different editions.
-    // First crate to claim a file wins. We also track the owner's
-    // manifest path + edition so the collision warning can render both
-    // claim sites with line numbers (rustc-style multi-span).
     let mut claimed: HashMap<PathBuf, ClaimSite> = HashMap::new();
-    // Editions seen across selected crates. If more than one shows up,
-    // we emit a single multi-edition warning at the end (off by default
-    // — it's only an advisory). Common in long-lived workspaces with
-    // crates pinned to old editions.
     let mut editions_seen: HashMap<Edition, String> = HashMap::new();
-    // Per-crate rustfmt config governance: nearest rustfmt.toml (walking
-    // up to the workspace root) for each selected crate. Lets us flag
-    // crate-level configs that shadow the workspace one.
     let mut governed: HashMap<PathBuf, Vec<(String, Edition)>> = HashMap::new();
-    // Crates whose Cargo.toml has no `edition` key — cargo defaults them
-    // to 2015, which is almost always unintended in a modern workspace.
     let mut implicit_2015: Vec<String> = Vec::new();
 
     for pkg in &metadata.packages {
@@ -65,65 +52,53 @@ pub(crate) fn run(cfg: &Config, tx: &Sender<CrateUnit>) -> Result<Option<cache::
             continue;
         }
 
-        let edition: Edition =
-            pkg.edition
-                .try_into()
-                .map_err(|UnknownEdition(year)| Error::UnsupportedEdition {
-                    edition: year,
-                    package: pkg.name.to_string(),
-                })?;
-        editions_seen
-            .entry(edition)
-            .or_insert_with(|| pkg.name.to_string());
-        let manifest_dir: PathBuf = pkg
-            .manifest_path
-            .parent()
-            .map(|p| p.as_std_path().to_path_buf())
-            .ok_or_else(|| {
-                Error::Io(std::io::Error::other(format!(
-                    "manifest_path has no parent: {}",
-                    pkg.manifest_path
-                )))
-            })?;
+        let pkg_edition = parse_edition(pkg.edition, &pkg.name)?;
+        let manifest_dir = manifest_dir_of(pkg)?;
+        let nearest_cfg = (cfg.warnings || cache_opt.is_some())
+            .then(|| find_nearest_config(&manifest_dir, &ws_root))
+            .flatten();
         if cfg.warnings
-            && let Some(cfg_file) = find_nearest_config(&manifest_dir, &ws_root)
-        {
-            governed
-                .entry(cfg_file)
-                .or_default()
-                .push((pkg.name.to_string(), edition));
-        }
-        if cfg.warnings
-            && edition == Edition::E2015
+            && pkg_edition == Edition::E2015
             && !cargo_toml_declares_edition(pkg.manifest_path.as_std_path())
         {
             implicit_2015.push(pkg.name.to_string());
         }
-        let entry_points =
-            collect_entry_points(pkg, edition, &mut claimed, cfg.warnings, &ws_roots);
-        if entry_points.is_empty() {
+        let by_edition = collect_entry_points(pkg, &mut claimed, cfg.warnings, &ws_roots)?;
+        record_governance(
+            pkg,
+            pkg_edition,
+            &by_edition,
+            nearest_cfg.as_deref(),
+            cfg.warnings,
+            &mut editions_seen,
+            &mut governed,
+        );
+        if by_edition.is_empty() {
             continue;
         }
 
         let size_bytes = if let Some(c) = cache_opt.as_mut() {
+            let editions: Vec<Edition> = by_edition.iter().map(|(e, _)| *e).collect();
+            let salt = c.crate_salt(&editions, nearest_cfg.as_deref());
             let built = cache::build(&manifest_dir);
-            if c.matches(&manifest_dir, &built.fingerprint) {
-                // Cached fingerprint matches — skip dispatch entirely.
+            if c.matches(&manifest_dir, salt, &built.fingerprint) {
                 continue;
             }
-            c.stage(manifest_dir.clone(), built.fingerprint);
+            c.stage(manifest_dir.clone(), salt, built.fingerprint);
             built.size_bytes
         } else {
             size::estimate(&manifest_dir)
         };
-        let unit = CrateUnit {
-            edition,
-            manifest_dir,
-            files: entry_points,
-            size_bytes,
-        };
-        if tx.send(unit).is_err() {
-            return Err(Error::SendClosed);
+        for (edition, files) in by_edition {
+            let unit = CrateUnit {
+                edition,
+                manifest_dir: manifest_dir.clone(),
+                files,
+                size_bytes,
+            };
+            if tx.send(unit).is_err() {
+                return Err(Error::SendClosed);
+            }
         }
     }
 
@@ -139,39 +114,115 @@ pub(crate) fn run(cfg: &Config, tx: &Sender<CrateUnit>) -> Result<Option<cache::
     Ok(cache_opt)
 }
 
-/// Canonicalize each of `pkg`'s target entry-point paths and claim them. The
-/// first crate to claim a file keeps it; a later claimant only triggers a
-/// collision warning (when `warnings` is set). Returns the files this crate
-/// owns — those not already claimed by an earlier crate.
+/// Validate every selected package's and target's edition up front (pure
+/// in-memory scan) so an `UnsupportedEdition` error fails cleanly before any
+/// crate is dispatched to workers and mutated on disk.
+fn validate_editions(
+    packages: &[cargo_metadata::Package],
+    selected: &HashSet<&cargo_metadata::PackageId>,
+) -> Result<()> {
+    for pkg in packages {
+        if !selected.contains(&pkg.id) {
+            continue;
+        }
+        parse_edition(pkg.edition, &pkg.name)?;
+        for tgt in &pkg.targets {
+            parse_edition(tgt.edition, &pkg.name)?;
+        }
+    }
+    Ok(())
+}
+
+fn manifest_dir_of(pkg: &cargo_metadata::Package) -> Result<PathBuf> {
+    pkg.manifest_path
+        .parent()
+        .map(|p| p.as_std_path().to_path_buf())
+        .ok_or_else(|| {
+            Error::Io(std::io::Error::other(format!(
+                "manifest_path has no parent: {}",
+                pkg.manifest_path
+            )))
+        })
+}
+
+fn record_governance(
+    pkg: &cargo_metadata::Package,
+    pkg_edition: Edition,
+    by_edition: &[(Edition, Vec<PathBuf>)],
+    nearest_cfg: Option<&Path>,
+    emit_warnings: bool,
+    editions_seen: &mut HashMap<Edition, String>,
+    governed: &mut HashMap<PathBuf, Vec<(String, Edition)>>,
+) {
+    let mut record = |ed: Edition| {
+        editions_seen
+            .entry(ed)
+            .or_insert_with(|| pkg.name.to_string());
+        if emit_warnings && let Some(cfg_file) = nearest_cfg {
+            governed
+                .entry(cfg_file.to_path_buf())
+                .or_default()
+                .push((pkg.name.to_string(), ed));
+        }
+    };
+    if by_edition.is_empty() {
+        record(pkg_edition);
+    } else {
+        for &(ed, _) in by_edition {
+            record(ed);
+        }
+    }
+}
+
+fn parse_edition(raw: cargo_metadata::Edition, package: &str) -> Result<Edition> {
+    raw.try_into()
+        .map_err(|UnknownEdition(year)| Error::UnsupportedEdition {
+            edition: year,
+            package: package.to_string(),
+        })
+}
+
+/// Canonicalize each of `pkg`'s target entry-point paths, claim them, and group
+/// them by target edition (Cargo allows per-target edition overrides). The
+/// first crate to claim a file keeps it; a later claimant from a different
+/// crate triggers a collision warning when `emit_warnings` is set. Returns
+/// `(edition, files)` groups sorted deterministically by edition.
 fn collect_entry_points(
     pkg: &cargo_metadata::Package,
-    edition: Edition,
     claimed: &mut HashMap<PathBuf, ClaimSite>,
     emit_warnings: bool,
     roots: &WsRoots,
-) -> Vec<PathBuf> {
-    let mut entry_points: Vec<PathBuf> = Vec::new();
+) -> Result<Vec<(Edition, Vec<PathBuf>)>> {
+    let mut by_edition: Vec<(Edition, Vec<PathBuf>)> = Vec::new();
     for tgt in &pkg.targets {
+        let tgt_edition = parse_edition(tgt.edition, &pkg.name)?;
         let raw = tgt.src_path.as_std_path().to_path_buf();
         let canon = raw.canonicalize().unwrap_or(raw);
         let claim_site = ClaimSite {
             name: pkg.name.to_string(),
-            edition,
+            edition: tgt_edition,
             manifest_path: pkg.manifest_path.as_std_path().to_path_buf(),
         };
         match claimed.entry(canon.clone()) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert(claim_site);
-                entry_points.push(canon);
+                if let Some((_, files)) = by_edition.iter_mut().find(|(e, _)| *e == tgt_edition) {
+                    files.push(canon);
+                } else {
+                    by_edition.push((tgt_edition, vec![canon]));
+                }
             }
             std::collections::hash_map::Entry::Occupied(o) => {
-                if emit_warnings {
+                if emit_warnings && o.get().manifest_path != claim_site.manifest_path {
                     warnings::emit_claim_collision_warning(roots, &canon, o.get(), &claim_site);
                 }
             }
         }
     }
-    entry_points
+    if by_edition.len() > 1 {
+        by_edition.sort_by_key(|(e, _)| e.as_str());
+    }
+    Ok(by_edition)
 }
 
 /// Resolve which workspace packages to format. Precedence (matches `cargo fmt`):
@@ -204,10 +255,11 @@ fn select_packages<'a>(
             .filter(|p| workspace_members.contains(&p.id))
             .map(|p| p.name.as_str())
             .collect();
+        let mut seen_unknown: HashSet<&str> = HashSet::new();
         let unknown: Vec<String> = cfg
             .packages
             .iter()
-            .filter(|n| !member_names.contains(n.as_str()))
+            .filter(|n| !member_names.contains(n.as_str()) && seen_unknown.insert(n.as_str()))
             .cloned()
             .collect();
         if !unknown.is_empty() {
@@ -265,9 +317,11 @@ fn find_manifest_upward(start: &Path) -> Option<PathBuf> {
 
 /// Walk up from `start` (inclusive) to `root` (inclusive) looking for a
 /// rustfmt config. rustfmt resolves config per file by walking up from
-/// the file's directory and uses the nearest one it finds. Lookup order
-/// (`.rustfmt.toml` then `rustfmt.toml`) matches `cache::compute_tool_hash`.
+/// the file's directory and uses the nearest one it finds. If `start` lies
+/// outside `root` (e.g. a sibling workspace member like `../other`), check
+/// `start` itself without escaping upward into unrelated parent directories.
 fn find_nearest_config(start: &Path, root: &Path) -> Option<PathBuf> {
+    let within_root = start.starts_with(root);
     let mut dir = start;
     loop {
         for name in [".rustfmt.toml", "rustfmt.toml"] {
@@ -276,29 +330,60 @@ fn find_nearest_config(start: &Path, root: &Path) -> Option<PathBuf> {
                 return Some(cand);
             }
         }
-        if dir == root {
+        if !within_root || dir == root {
             return None;
         }
         dir = dir.parent()?;
     }
 }
 
-/// True if `manifest_path` declares an `edition` key — an explicit value
-/// or `edition.workspace = true`. When absent, cargo defaults to 2015.
-/// On read failure we assume it's declared, to avoid a false warning.
-/// Best-effort line scan, like the other Cargo.toml helpers here.
+/// True if `manifest_path` declares a `[package]` `edition` key — an explicit
+/// value, `edition.workspace = true`, or a `[package.edition]` table. When
+/// absent, cargo defaults to 2015. On read failure we assume it's declared, to
+/// avoid a false warning. Best-effort line scan, like the other Cargo.toml
+/// helpers here.
 fn cargo_toml_declares_edition(manifest_path: &Path) -> bool {
     let Ok(content) = std::fs::read_to_string(manifest_path) else {
         return true;
     };
-    content.lines().any(|line| {
-        let trimmed = line.trim_start();
+    cargo_toml_content_declares_edition(&content)
+}
+
+fn cargo_toml_content_declares_edition(content: &str) -> bool {
+    let mut in_package = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            let header = trimmed
+                .split_once('#')
+                .map_or(trimmed, |(before, _)| before)
+                .trim();
+            let table = header
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .filter(|inner| !inner.starts_with('['))
+                .map(str::trim);
+            if table == Some("package.edition") {
+                return true;
+            }
+            in_package = table == Some("package");
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
         let Some(rest) = trimmed.strip_prefix("edition") else {
-            return false;
+            continue;
         };
         let rest = rest.trim_start();
-        rest.starts_with('=') || rest.starts_with('.')
-    })
+        if rest.starts_with('=') || rest.starts_with('.') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Where a crate declared a target — captured so the collision warning
@@ -333,6 +418,11 @@ impl WsRoots {
     /// The raw (non-canonicalized) workspace root, as cargo reported it.
     pub(super) fn raw(&self) -> &Path {
         &self.raw
+    }
+
+    /// The canonicalized workspace root.
+    pub(super) fn canon(&self) -> &Path {
+        &self.canon
     }
 
     /// Strip the workspace-root prefix from `p` if possible, falling back to
@@ -374,6 +464,24 @@ mod tests {
         std::fs::write(&absent, "[package]\nname = \"x\"\n").unwrap();
         assert!(!cargo_toml_declares_edition(&absent));
 
+        // An `edition` key in another table (`[workspace.package]`, `[[bin]]`)
+        // does not count as `[package].edition`.
+        let other_section = dir.join("other-section.toml");
+        std::fs::write(
+            &other_section,
+            "[package]\nname = \"x\"\n\n[workspace.package]\nedition = \"2021\"\n\n[[bin]]\nname = \"b\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        assert!(!cargo_toml_declares_edition(&other_section));
+
+        let subtable = dir.join("subtable.toml");
+        std::fs::write(
+            &subtable,
+            "[package]\nname = \"x\"\n[package.edition]\nworkspace = true\n",
+        )
+        .unwrap();
+        assert!(cargo_toml_declares_edition(&subtable));
+
         // An unreadable manifest is assumed to declare an edition, so we never
         // emit a false "implicit 2015" warning on a read error.
         assert!(cargo_toml_declares_edition(&dir.join("missing.toml")));
@@ -400,6 +508,21 @@ mod tests {
         assert_eq!(
             find_nearest_config(&nested, &root),
             Some(nested.join(".rustfmt.toml"))
+        );
+
+        // A sibling member outside `ws_root` must not walk above `ws_root` into
+        // an unrelated parent directory's rustfmt.toml.
+        let parent = root.join("parent");
+        let ws = parent.join("ws");
+        let sibling = parent.join("sibling");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(parent.join("rustfmt.toml"), "max_width = 80\n").unwrap();
+        assert_eq!(find_nearest_config(&sibling, &ws), None);
+        std::fs::write(sibling.join("rustfmt.toml"), "max_width = 90\n").unwrap();
+        assert_eq!(
+            find_nearest_config(&sibling, &ws),
+            Some(sibling.join("rustfmt.toml"))
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -28,14 +28,18 @@ fn format_batch(batch: &Batch, cfg: &Config) -> BatchResult {
         }
     }
 
-    let mut cmd = Command::new("rustfmt");
+    let mut cmd = Command::new(crate::rustfmt_bin());
     // cwd doesn't affect rustfmt.toml resolution — rustfmt walks up from
     // each *file's* path. Pass absolute file paths (we canonicalize in
     // discover) and any cwd works. Pick the sort_key crate so spawn
     // diagnostics are at least pointing at one of the batch's crates.
-    cmd.current_dir(&sort_key);
+    if !sort_key.as_os_str().is_empty() {
+        cmd.current_dir(&sort_key);
+    }
     cmd.arg("--edition").arg(batch.edition.as_str());
-    if cfg.check {
+    // `rustfmt` rejects duplicate `--check` flags, whereas `cargo fmt --check -- --check`
+    // accepts them. Skip adding `--check` when the user already passed it after `--`.
+    if cfg.check && !cfg.rustfmt_args.iter().any(|a| a == "--check") {
         cmd.arg("--check");
     }
     for arg in &cfg.rustfmt_args {
