@@ -80,8 +80,15 @@ impl PriorityQueue {
     /// Mark the queue closed: no more pushes will arrive. Workers
     /// blocked in `pop()` wake up and observe `None` once the heap
     /// drains.
+    ///
+    /// Recovers from a poisoned mutex rather than panicking so calling
+    /// `close()` from a drop guard during an unwind cannot trigger a
+    /// double-panic abort.
     pub(crate) fn close(&self) {
-        let mut inner = self.inner.lock().expect("queue mutex poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.closed = true;
         self.cv.notify_all();
     }
@@ -100,5 +107,52 @@ impl PriorityQueue {
             }
             inner = self.cv.wait(inner).expect("queue mutex poisoned");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Tests assert by panicking; `unwrap` is the idiomatic way to fail loudly.
+    #![allow(clippy::unwrap_used)]
+
+    use super::PriorityQueue;
+    use crate::types::{Batch, CrateUnit, Edition};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn batch(name: &str, size_bytes: u64) -> Batch {
+        Batch {
+            edition: Edition::E2021,
+            units: vec![CrateUnit {
+                edition: Edition::E2021,
+                manifest_dir: PathBuf::from(name),
+                files: vec![PathBuf::from(name)],
+                size_bytes,
+            }],
+        }
+    }
+
+    #[test]
+    fn pops_largest_batch_first_and_drains_after_close() {
+        let q = PriorityQueue::new();
+        q.push(batch("small", 10));
+        q.push(batch("huge", 1_000));
+        q.push(batch("medium", 100));
+        q.close();
+
+        let sizes: Vec<u64> = std::iter::from_fn(|| q.pop())
+            .map(|b| b.size_bytes())
+            .collect();
+        assert_eq!(sizes, vec![1_000, 100, 10]);
+        assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn blocked_pop_unblocks_when_queue_closes() {
+        let q = Arc::new(PriorityQueue::new());
+        let q_worker = q.clone();
+        let h = std::thread::spawn(move || q_worker.pop());
+        q.close();
+        assert!(h.join().unwrap().is_none());
     }
 }

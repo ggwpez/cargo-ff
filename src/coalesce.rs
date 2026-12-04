@@ -86,7 +86,7 @@ fn flush_window(mut units: Vec<CrateUnit>, batch_size: usize, queue: &PriorityQu
         let Some(Reverse((size, idx))) = heap.pop() else {
             unreachable!("LPT heap seeded with n_batches >= 1 bins and refilled each iteration")
         };
-        let new_size = size + unit.size_bytes;
+        let new_size = size.saturating_add(unit.size_bytes);
         bins[idx].push(unit);
         heap.push(Reverse((new_size, idx)));
     }

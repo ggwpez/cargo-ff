@@ -74,22 +74,29 @@ fn render_claim_span(
         let pad = line_no.to_string().len();
         let blank = " ".repeat(pad);
         let body = line_text.trim_end();
+        let trimmed = body.trim_start();
+        let leading = &body[..body.len() - trimmed.len()];
+        let col = leading.chars().count() + 1;
         let _ = writeln!(
             buf,
-            " {blank}{f}-->{fr} {}:{line_no}:1",
+            " {blank}{f}-->{fr} {}:{line_no}:{col}",
             roots.rel(&site.manifest_path).display()
         );
         let _ = writeln!(buf, " {blank} {f}|{fr}");
         let _ = writeln!(buf, " {f}{line_no} |{fr} {body}");
-        let carets = "^".repeat(body.len());
+        let carets = "^".repeat(trimmed.chars().count());
         let label = if caret_label.is_empty() {
             String::new()
         } else {
             format!(" {caret_label}")
         };
-        let _ = writeln!(buf, " {blank} {f}| {carets}{label}{fr}");
+        let _ = writeln!(buf, " {blank} {f}|{fr} {leading}{f}{carets}{label}{fr}");
     } else {
-        let _ = writeln!(buf, "  {f}-->{fr} {}", roots.rel(&site.manifest_path).display());
+        let _ = writeln!(
+            buf,
+            "  {f}-->{fr} {}",
+            roots.rel(&site.manifest_path).display()
+        );
     }
 }
 
@@ -137,13 +144,22 @@ fn find_target_path_line(manifest_path: &Path, target_canon: &Path) -> Option<(u
     None
 }
 
+fn extract_quoted_value(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let (quote, rest) = if let Some(r) = s.strip_prefix('"') {
+        ('"', r)
+    } else {
+        ('\'', s.strip_prefix('\'')?)
+    };
+    let end = rest.find(quote)?;
+    Some(&rest[..end])
+}
+
 fn extract_path_string(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     let rest = trimmed.strip_prefix("path")?.trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let rest = rest.strip_prefix('=')?;
+    extract_quoted_value(rest)
 }
 
 /// A `rustfmt.toml` sitting below the workspace root silently overrides
@@ -157,7 +173,7 @@ pub(super) fn emit_shadow_config_warning(
     use std::fmt::Write as _;
     let mut shadows: Vec<(&PathBuf, &Vec<(String, Edition)>)> = governed
         .iter()
-        .filter(|(cfg, _)| cfg.parent() != Some(roots.raw()))
+        .filter(|(cfg, _)| cfg.parent() != Some(roots.raw()) && cfg.parent() != Some(roots.canon()))
         .collect();
     if shadows.is_empty() {
         return;
@@ -178,6 +194,7 @@ pub(super) fn emit_shadow_config_warning(
     for (cfg, crates) in &shadows {
         let mut names: Vec<&str> = crates.iter().map(|(name, _)| name.as_str()).collect();
         names.sort_unstable();
+        names.dedup();
         let joined = names
             .iter()
             .map(|name| format!("`{name}`"))
@@ -292,8 +309,9 @@ pub(super) fn emit_implicit_edition_warning(names: &[String]) {
     let _ = std::io::stderr().write_all(buf.as_bytes());
 }
 
-/// Best-effort scan for a top-level `edition = "..."` in a rustfmt.toml.
-/// Not a real TOML parser — rustfmt.toml is flat, so a line scan suffices.
+/// Best-effort scan for a top-level `edition = "..."` or `edition = '...'` in
+/// a rustfmt.toml. Not a real TOML parser — rustfmt.toml is flat, so a line
+/// scan suffices.
 fn extract_toml_edition(content: &str) -> Option<String> {
     for line in content.lines() {
         let trimmed = line.trim_start();
@@ -304,14 +322,9 @@ fn extract_toml_edition(content: &str) -> Option<String> {
         let Some(rest) = rest.strip_prefix('=') else {
             continue;
         };
-        let rest = rest.trim_start();
-        let Some(rest) = rest.strip_prefix('"') else {
-            continue;
-        };
-        let Some(end) = rest.find('"') else {
-            continue;
-        };
-        return Some(rest[..end].to_string());
+        if let Some(val) = extract_quoted_value(rest) {
+            return Some(val.to_string());
+        }
     }
     None
 }
@@ -322,8 +335,15 @@ mod tests {
 
     #[test]
     fn extract_path_string_reads_quoted_value() {
-        assert_eq!(extract_path_string(r#"path = "src/lib.rs""#), Some("src/lib.rs"));
+        assert_eq!(
+            extract_path_string(r#"path = "src/lib.rs""#),
+            Some("src/lib.rs")
+        );
         assert_eq!(extract_path_string(r#"  path="foo.rs""#), Some("foo.rs"));
+        assert_eq!(
+            extract_path_string("path = 'src/bin/tool.rs'"),
+            Some("src/bin/tool.rs")
+        );
     }
 
     #[test]
@@ -336,10 +356,17 @@ mod tests {
 
     #[test]
     fn extract_toml_edition_finds_literal() {
-        assert_eq!(extract_toml_edition("edition = \"2021\"\n"), Some("2021".to_string()));
+        assert_eq!(
+            extract_toml_edition("edition = \"2021\"\n"),
+            Some("2021".to_string())
+        );
         assert_eq!(
             extract_toml_edition("[package]\nedition=\"2018\"\n"),
             Some("2018".to_string())
+        );
+        assert_eq!(
+            extract_toml_edition("edition = '2024'\n"),
+            Some("2024".to_string())
         );
     }
 

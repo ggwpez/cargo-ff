@@ -12,7 +12,14 @@ use std::io::Write;
 
 pub(crate) fn aggregate(rx: Receiver<BatchResult>) -> Report {
     let mut results: Vec<BatchResult> = rx.into_iter().collect();
-    results.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    results.sort_by(|a, b| {
+        a.sort_key.cmp(&b.sort_key).then_with(|| {
+            a.files
+                .first()
+                .map(|f| &f.file)
+                .cmp(&b.files.first().map(|f| &f.file))
+        })
+    });
 
     let mut failures = Vec::new();
     let mut exit_code = 0;
@@ -81,23 +88,39 @@ mod tests {
     #[test]
     fn nonzero_exit_attributes_every_file_in_the_batch() {
         let (tx, rx) = unbounded();
-        tx.send(result("a", 1, &[("a/src/lib.rs", "a"), ("a/src/main.rs", "a")]))
-            .unwrap();
+        tx.send(result(
+            "a",
+            1,
+            &[("a/src/lib.rs", "a"), ("a/src/main.rs", "a")],
+        ))
+        .unwrap();
         drop(tx);
         let report = aggregate(rx);
         assert_eq!(report.exit_code, 1);
-        assert_eq!(report.failures.len(), 2, "each file in a failing batch is reported");
+        assert_eq!(
+            report.failures.len(),
+            2,
+            "each file in a failing batch is reported"
+        );
     }
 
     #[test]
     fn failures_follow_deterministic_sort_key_order() {
         let (tx, rx) = unbounded();
-        // Sent out of order; the aggregator sorts by sort_key before emitting.
+        // Sent out of order; the aggregator sorts by sort_key (and breaks ties by file).
         tx.send(result("z", 1, &[("z/src/lib.rs", "z")])).unwrap();
-        tx.send(result("a", 1, &[("a/src/lib.rs", "a")])).unwrap();
+        tx.send(result("a", 1, &[("a/src/z.rs", "a")])).unwrap();
+        tx.send(result("a", 1, &[("a/src/a.rs", "a")])).unwrap();
         drop(tx);
         let report = aggregate(rx);
-        let dirs: Vec<_> = report.failures.iter().map(|f| f.manifest_dir.clone()).collect();
-        assert_eq!(dirs, vec![PathBuf::from("a"), PathBuf::from("z")]);
+        let files: Vec<_> = report.failures.iter().map(|f| f.file.clone()).collect();
+        assert_eq!(
+            files,
+            vec![
+                PathBuf::from("a/src/a.rs"),
+                PathBuf::from("a/src/z.rs"),
+                PathBuf::from("z/src/lib.rs"),
+            ]
+        );
     }
 }
